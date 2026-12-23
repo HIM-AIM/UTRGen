@@ -120,9 +120,12 @@ def main():
 
     model, _ = build_gpt2(tokenizer, args.n_embd, args.n_layer, args.n_head, args.max_length)
     if args.pretrain_ckpt is not None:
-        pretrained_state = torch.load(args.pretrain_ckpt, map_location='cpu')
-        model.load_state_dict(pretrained_state, strict=False)
+        state = torch.load(args.pretrain_ckpt, map_location='cpu')
+        sd = state['state_dict'] if isinstance(state, dict) and 'state_dict' in state else state
+        new_sd = {k.replace('model.', ''): v for k, v in sd.items()}
+        missing_keys, unexpected_keys = model.load_state_dict(new_sd, strict=False)
         print(f"Loaded pretrained weights: {args.pretrain_ckpt}")
+        print(f"Missing keys: {len(missing_keys)}, Unexpected keys: {len(unexpected_keys)}")
     regressor_class = get_regressor(args.regressor)
     lit_model = regressor_class(freeze_encoder=args.freeze_encoder, pretrained_model=model, lr=args.lr, log_name=None, input_len=max_data_length)
     train_base = os.path.splitext(os.path.basename(args.train_path))[0]

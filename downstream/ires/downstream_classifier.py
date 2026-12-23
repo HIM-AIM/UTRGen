@@ -17,12 +17,6 @@ class LitDownstreamClassifier(pl.LightningModule):
             for p in self.pretrained_model.parameters():
                 p.requires_grad = False
         self.hidden_size = self.pretrained_model.config.n_embd
-        self.regressor = nn.Sequential(
-            nn.Linear(self.hidden_size, 256),
-            nn.ReLU(),
-            nn.Dropout(0.1),
-            nn.Linear(256, num_classes)
-        )
         self.filter_len = 8
         self.nbr_filters = 64
         self.dropout1 = 0.1
@@ -101,10 +95,21 @@ class LitDownstreamClassifier(pl.LightningModule):
             # self.acc.reset()
 
     def configure_optimizers(self):
-        optimizer = optim.AdamW([
+        # The classification head used in forward is the CNN branch (conv1 -> conv2 -> fc),
+        # so the optimizer must update its parameters (not the unused MLP regressor).
+        head_params = (
+            list(self.conv1.parameters())
+            + list(self.conv2.parameters())
+            + list(self.fc.parameters())
+        )
+        param_groups = [
             {'params': self.pretrained_model.parameters(), 'lr': 3e-5},
-            {'params': self.regressor.parameters(), 'lr': self.lr}
-        ], weight_decay=0.01)
+            {'params': head_params, 'lr': self.lr},
+        ]
+        # With freeze_encoder=True the backbone params have requires_grad=False;
+        # drop empty groups to avoid AdamW "empty parameter list" errors.
+        param_groups = [g for g in param_groups if any(p.requires_grad for p in g['params'])]
+        optimizer = optim.AdamW(param_groups, weight_decay=0.01)
         scheduler = {
             'scheduler': torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=10),
             'interval': 'epoch',
