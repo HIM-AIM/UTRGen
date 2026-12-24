@@ -21,7 +21,8 @@ utrgen_release/
 │   ├── te_el/          #   TE and EL prediction (10-fold CV)
 │   ├── mrl/            #   MRL prediction (ranking split)
 │   ├── ires/           #   IRES classification (10-fold CV)
-│   └── rbp/            #   RBP binding / motif recognition (fine-tune & linear probe)
+│   ├── rbp/            #   RBP binding / motif recognition (fine-tune & linear probe)
+│   └── snv/            #   Zero-shot 5'UTR SNV variant-effect benchmark
 ├── rl/                 # Stage III: Reinforcement learning (GRPO)
 ├── generate/           # Sequence generation
 ├── ckpts/              # Model checkpoints (download separately)
@@ -238,6 +239,61 @@ rbp_probe_levelA.tsv      # probe: one row per (RBP, feature), features = UTRGen
 ```
 
 Fine-tuning columns: `RBP, feature, n, n_pos, n_neg, auroc_mean, auroc_std, aupr_mean, aupr_std, acc_mean, acc_std, auroc_per_fold, best_epoch_per_fold`. Probe columns: `RBP, feature, n, auroc_mean, auroc_std, aupr_mean, aupr_std, acc_mean, acc_std`.
+
+#### SNV Task (Zero-shot Variant Effect)
+
+Zero-shot evaluation of the pre-trained UTRGen model on 5'UTR single-nucleotide variants (SNVs) from ClinVar: for each reference/alternative mature 5'UTR pair, the sequence log-likelihood change is computed with the original pre-trained weights (no fine-tuning on variant labels, no use of clinical labels for scoring). The pipeline has four phases:
+
+1. **Phase 1 — data audit** (`audit.py`): filter ClinVar records (`gtf_feature=5UTR`, `variant_type=SNV`, binary `clinsig` P/LP vs. B/LB), de-duplicate, check assembly / coordinate convention, and write the candidate manifest (`01_*.tsv`, `01_dataset_audit.md`).
+2. **Phase 2 — mature 5'UTR reconstruction** (`fetch_transcripts.py`, `reconstruct_utr.py`): fetch RefSeq mRNA GenBank flatfiles (NCBI EDirect `efetch`), reconstruct mature 5'UTRs from the CDS start, map variants (`c.-N` → 0-based UTR position), verify the REF allele, and build Hamming-1 REF/ALT pairs (`02_*.tsv`, `02_ref.fa`, `02_alt.fa`, `02_reconstruction_qc.md`).
+3. **Phase 3 — zero-shot scoring** (`score_utrgen_zeroshot.py`): `delta_ll_no_eos`, `delta_ll_with_eos` and `site_llr` per variant. 5'UTRs longer than 255 nt use a variant-centered 255 nt window (255 nt + EOS = 256 tokens). `audit_checkpoint.py` (weight alignment / strict load) and `test_scoring_alignment.py` (scoring unit tests) are the verification gates.
+4. **Phase 4 — statistics** (`compare_baselines.py`): AUROC / AP with 3000-resample bootstrap CIs (variant-level and site-cluster) against precomputed variant-effect baselines in the input table (Evo 2 7B/40B, phyloP100way, CADD, GPN-MSA). Optional GEMORNA / UTR-LM / mRNABERT score tables (`03_gemorna_scores.tsv`, `03_utrlm_site_scores.tsv`, `03_mrnabert_site_scores.tsv`) are merged and evaluated if present in `--work_dir`.
+
+```bash
+cd downstream/snv
+# Phase 1
+python audit.py --input_csv path/to/processed_clivnar_with_scores.csv --output_dir outputs
+# Phase 2
+python fetch_transcripts.py --manifest outputs/01_candidate_manifest.tsv --output_dir reference
+python reconstruct_utr.py --manifest outputs/01_candidate_manifest.tsv \
+  --genbank reference/refseq_transcripts.gb --output_dir outputs
+# Phase 3
+python audit_checkpoint.py --pretrain_ckpt path/to/pretrained.ckpt
+python test_scoring_alignment.py --pretrain_ckpt path/to/pretrained.ckpt --vocab_file ../../vocab.txt
+python score_utrgen_zeroshot.py \
+  --pairs outputs/02_reference_variant_pairs.tsv \
+  --pretrain_ckpt path/to/pretrained.ckpt \
+  --vocab_file ../../vocab.txt \
+  --output_dir outputs --output_name 03_all_variant_scores.tsv --device cpu
+# Phase 4
+python compare_baselines.py --work_dir outputs
+```
+
+| Key Parameters | Description |
+|----------------|-------------|
+| `--input_csv` | ClinVar variant table with precomputed scores (Phase 1, required) |
+| `--manifest` | Phase 1 candidate manifest (Phase 2, required) |
+| `--genbank` | RefSeq transcripts GenBank flatfile (Phase 2b/2c, required) |
+| `--efetch` | Path to the NCBI EDirect `efetch` executable (default: `efetch` on PATH) |
+| `--pairs` | Phase 2 REF/ALT pair table (Phase 3, required) |
+| `--pretrain_ckpt` | UTRGen pre-trained checkpoint (required) |
+| `--vocab_file` | Path to `vocab.txt` (required) |
+| `--output_dir` | Output directory of each phase |
+| `--output_name` | Output TSV name for scoring (default: `03_smoke_test_scores.tsv`) |
+| `--ids_file` / `--limit` | Score only a subset of variants |
+| `--window_nt` | Window length in nucleotides (default: 255; +EOS = 256 tokens) |
+| `--device` | Scoring device (default: `cpu`) |
+| `--work_dir` | Directory holding Phase 1–3 outputs for Phase 4 (default: `outputs`) |
+
+**Expected Output:**
+
+```
+outputs/
+├── 01_candidate_manifest.tsv, 01_schema.tsv, 01_label_counts.tsv, 01_dataset_audit.md
+├── 02_mapped_variants.tsv, 02_reference_variant_pairs.tsv, 02_ref.fa, 02_alt.fa, 02_reconstruction_qc.md
+├── 03_all_variant_scores.tsv     # per-variant scores (delta_ll_no_eos, delta_ll_with_eos, site_llr, ...)
+└── 04_benchmark_metrics.tsv, 04_bootstrap_intervals.tsv, 04_sensitivity_splice.tsv, 04_roc_pr_curves.pdf/png
+```
 
 ### 3. Reinforcement Learning Fine-tuning (GRPO)
 
