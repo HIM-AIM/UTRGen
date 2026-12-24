@@ -20,7 +20,8 @@ utrgen_release/
 ├── downstream/         # Stage II: Downstream task fine-tuning
 │   ├── te_el/          #   TE and EL prediction (10-fold CV)
 │   ├── mrl/            #   MRL prediction (ranking split)
-│   └── ires/           #   IRES classification (10-fold CV)
+│   ├── ires/           #   IRES classification (10-fold CV)
+│   └── rbp/            #   RBP binding / motif recognition (fine-tune & linear probe)
 ├── rl/                 # Stage III: Reinforcement learning (GRPO)
 ├── generate/           # Sequence generation
 ├── ckpts/              # Model checkpoints (download separately)
@@ -166,6 +167,77 @@ checkpoints_ires/
 └── fold_0..9/
     └── gpt2-cls-*.ckpt                                                     # best checkpoint per fold
 ```
+
+#### RBP Task
+
+Evaluates how much RNA-binding-protein (RBP) information the pre-trained representations encode. Two difficulty levels are provided, and both use 5-fold stratified cross-validation with AUROC / AUPR / ACC (mean ± std) as metrics:
+
+- **Level A — motif presence (33 RBPs)**: for each RBP, matched positive/negative 5' UTR samples; positives contain the RBP motif, negatives do not.
+- **Level B — real binding (10 RBPs)**: eCLIP-validated bound vs. unbound 5' UTR segments for 10 RBPs. Level B has far fewer samples (125–586 per RBP), so full fine-tuning under-trains with the default settings; use `--epochs 40 --lr 3e-5`.
+
+Two readouts are available for UTRGen:
+- `utrgen_probe.py` — frozen backbone, **linear probe**: logistic regression on mean-pooled / EOS-pooled final-layer embeddings, plus composition and 4-mer frequency baselines.
+- `utrgen_finetune.py` — **full-parameter fine-tuning**: backbone + CNN classification head trained end-to-end, early stopping on validation AUROC, rollback to the best epoch for evaluation.
+
+**Data format:** `--samples_dir` contains one TSV per RBP named `<RBP>.tsv` with columns `seq` (RNA sequence; U is converted to T) and `label` (0/1). Extra columns are ignored.
+
+**Level A — full-parameter fine-tuning:**
+
+```bash
+cd downstream/rbp
+python utrgen_finetune.py \
+  --pretrain_ckpt path/to/pretrained.ckpt \
+  --vocab_file ../../vocab.txt \
+  --samples_dir path/to/rbp/samples \
+  --output_file rbp_finetune_levelA.tsv
+```
+
+**Level B — full-parameter fine-tuning** (smaller data, more epochs and larger LR):
+
+```bash
+python utrgen_finetune.py \
+  --pretrain_ckpt path/to/pretrained.ckpt \
+  --vocab_file ../../vocab.txt \
+  --samples_dir path/to/rbp/samples_binding10 \
+  --output_file rbp_finetune_levelB.tsv \
+  --epochs 40 --lr 3e-5
+```
+
+**Frozen linear probe** (works for both levels, e.g. Level A shown):
+
+```bash
+python utrgen_probe.py \
+  --pretrain_ckpt path/to/pretrained.ckpt \
+  --vocab_file ../../vocab.txt \
+  --samples_dir path/to/rbp/samples \
+  --output_file rbp_probe_levelA.tsv
+```
+
+| Key Parameters | Description |
+|----------------|-------------|
+| `--pretrain_ckpt` | Pre-trained checkpoint path (required) |
+| `--vocab_file` | Path to `vocab.txt` (required) |
+| `--samples_dir` | Directory with `<RBP>.tsv` sample files (required) |
+| `--output_file` | Output TSV path (required) |
+| `--rbps` | RBPs to run (default: all `.tsv` files in `--samples_dir`) |
+| `--folds` | Number of stratified CV folds (default: 5) |
+| `--epochs` | Max epochs per fold, fine-tuning only (default: 10; Level B: 40) |
+| `--patience` | Early-stopping patience on validation AUROC (default: 3) |
+| `--lr` | Learning rate (default: 1e-5; Level B: 3e-5) |
+| `--weight_decay` | AdamW weight decay (default: 1e-4) |
+| `--batch_size` | Batch size (default: 32 for fine-tuning, 64 for the probe) |
+| `--max_length` | Max sequence length (default: 256) |
+| `--seed` | Random seed (default: 42) |
+| `--gpu` | Visible GPU index for fine-tuning (default: 0) |
+
+**Expected Output:**
+
+```
+rbp_finetune_levelA.tsv   # fine-tuning: one row per RBP
+rbp_probe_levelA.tsv      # probe: one row per (RBP, feature), features = UTRGen_mean / UTRGen_EOS / composition / 4mer
+```
+
+Fine-tuning columns: `RBP, feature, n, n_pos, n_neg, auroc_mean, auroc_std, aupr_mean, aupr_std, acc_mean, acc_std, auroc_per_fold, best_epoch_per_fold`. Probe columns: `RBP, feature, n, auroc_mean, auroc_std, aupr_mean, aupr_std, acc_mean, acc_std`.
 
 ### 3. Reinforcement Learning Fine-tuning (GRPO)
 
